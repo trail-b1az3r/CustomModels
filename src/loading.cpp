@@ -9,7 +9,10 @@
 #include "UnityEngine/Texture2D.hpp"
 #include "UnityEngine/TextureFormat.hpp"
 #include "bsml/shared/BSML/MainThreadScheduler.hpp"
+#include "compat/QuestCompat.hpp"
+#include "config.hpp"
 #include "main.hpp"
+#include "reesaber.hpp"
 #include "metacore/shared/operators.hpp"
 #include "utils.hpp"
 #include "vivify/VivifyTextureDecode.hpp"
@@ -218,6 +221,13 @@ static void StartBundleLoad(std::string const& file) {
     logger.debug("extracting asset bundle {} to cache", file);
     std::thread([file, entry, cache]() {
         bool const ok = CustomModels::ExtractFileFromZip(file, entry, cache.string());
+        // a model built with Unity 6 (UnityFS format 8): the game's Unity 2021
+        // reads up to format 7, which has the same layout
+        if (ok) {
+            std::string message;
+            if (CustomModels::Compat::NormalizeArchive(cache.string(), message))
+                logger.info("{}: {}", file, message);
+        }
         BSML::MainThreadScheduler::Schedule([file, entry, cache, ok]() {
             if (ok)
                 LoadBundleFromCache(file, entry, cache);
@@ -567,25 +577,7 @@ void CustomModels::Asset::Load(std::string file, std::string assetName, std::fun
     logger.info("getting asset {} for {}", assetName, file);
     Unload();
 
-    // Trail sidecars point at their paired .whacker package. Resolve only a
-    // plain sibling filename so a manifest cannot escape the model directory.
-    std::string bundleFile = file;
-    auto const& sourceName = files[file].bundleSource;
-    if (!sourceName.empty()) {
-        std::filesystem::path const sourcePath(sourceName);
-        if (sourcePath.has_parent_path() || sourcePath.filename() != sourcePath ||
-            sourceName == "." || sourceName == ".." || !sourceName.ends_with(".whacker")) {
-            logger.error("invalid bundleSource '{}' in {}", sourceName, file);
-            onDone(false, true);
-            return;
-        }
-        bundleFile = (std::filesystem::path(file).parent_path() / sourcePath).string();
-        if (!files.contains(bundleFile)) {
-            logger.error("trail package {} references missing saber package {}", file, bundleFile);
-            onDone(false, true);
-            return;
-        }
-    }
+    std::string const bundleFile = file;
 
     loadingFile = file;
     loadingBundleFile = bundleFile;
@@ -668,7 +660,7 @@ void CustomModels::Asset::Unload() {
 
 std::map<std::string, CustomModels::Manifest> CustomModels::files;
 
-static std::set<std::string> const extensions = {".whacker", ".weeeeeeeeeeeeeeeeeeeee", ".cyoob", ".box"};
+static std::set<std::string> const extensions = {".whacker", ".cyoob", ".box"};
 
 static void LoadManifest(std::string const& file, std::map<std::string, CustomModels::Manifest>& out) {
     logger.debug("loading manifest for {}", file);
@@ -723,8 +715,67 @@ void CustomModels::LoadManifests() {
     std::filesystem::path folder = getDataDir(MOD_ID);
     for (auto const& subfolder : {"Sabers", "Notes", "Walls"})
         LoadDirectory(folder / subfolder, loaded);
+    // ReeSabers presets: .reesaber in ReeSabers or Sabers, .json in ReeSabers
+    for (auto const& subfolder : {"ReeSabers", "Sabers"}) {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(folder / subfolder, ec), end; !ec && it != end; it.increment(ec)) {
+            auto const& path = it->path();
+            if (!Ree::IsPresetFile(path.string()))
+                continue;
+            Manifest manifest;
+            if (Ree::MakeManifest(path.string(), manifest))
+                loaded[path.string()] = std::move(manifest);
+        }
+    }
     files.swap(loaded);
 
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
     logger.info("indexed {} model(s) in {} ms", files.size(), ms);
+}
+
+// Trail packages (.weeeeeeeeeeeeeeeeeeeee) were a separate list entry pointing
+// at a converted saber. Every saber is now listed for its trail directly, so
+// they are removed, and selections that pointed at one now point at its saber.
+void CustomModels::RemoveTrailPackages() {
+    static constexpr std::string_view extension = ".weeeeeeeeeeeeeeeeeeeee";
+    std::filesystem::path folder = std::filesystem::path(getDataDir(MOD_ID)) / "Sabers";
+    std::error_code ec;
+    std::map<std::string, std::string> replacements;  // package -> saber
+    for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        auto path = it->path();
+        auto ext = path.extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext != extension)
+            continue;
+        std::string saber;
+        auto package = ReadFileFromZip(path.string(), "package.json");
+        static constexpr std::string_view key = "\"bundleSource\": \"";
+        if (auto at = package.find(key); at != std::string::npos) {
+            auto start = at + key.size();
+            auto stop = package.find('"', start);
+            auto name = std::filesystem::path(package.substr(start, stop - start)).filename();
+            if (!name.empty())
+                saber = (folder / name).string();
+        }
+        replacements[path.string()] = saber;
+    }
+    if (replacements.empty())
+        return;
+
+    bool changed = false;
+    for (auto& [_, profile] : getConfig().Profiles) {
+        for (auto* model : {&profile.TrailModel, &profile.MenuTrailModel}) {
+            if (auto it = replacements.find(*model); it != replacements.end()) {
+                *model = it->second;
+                changed = true;
+            }
+        }
+    }
+    if (changed)
+        getConfig().Save();
+    for (auto const& [path, _] : replacements) {
+        std::error_code removeError;
+        std::filesystem::remove(path, removeError);
+    }
+    logger.info("removed {} trail package(s); their sabers are listed in the trail list", replacements.size());
 }

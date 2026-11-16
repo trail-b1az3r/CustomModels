@@ -21,6 +21,9 @@ namespace CustomModels {
         virtual bool ParseInfo(std::string const& file) = 0;
         virtual std::string ObjectName() = 0;
         virtual void PostLoad() = 0;
+        // Loads a file that is not an asset bundle package (a ReeSabers
+        // preset). Returns false if the file is not one this asset handles.
+        virtual bool LoadSpecial(std::string const& file) { return false; }
 
         void Load(std::string const& file, std::function<void()> onDone);
     };

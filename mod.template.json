@@ -17,10 +17,6 @@
       "destination": "/sdcard/ModData/com.beatgames.beatsaber/Mods/CustomModels/Sabers/"
     },
     {
-      "extension": "weeeeeeeeeeeeeeeeeeeee",
-      "destination": "/sdcard/ModData/com.beatgames.beatsaber/Mods/CustomModels/Sabers/"
-    },
-    {
       "extension": "cyoob",
       "destination": "/sdcard/ModData/com.beatgames.beatsaber/Mods/CustomModels/Notes/"
     },
@@ -51,6 +47,10 @@
     {
       "extension": "qwall",
       "destination": "/sdcard/ModData/com.beatgames.beatsaber/Mods/CustomModels/Legacy/"
+    },
+    {
+      "extension": "reesaber",
+      "destination": "/sdcard/ModData/com.beatgames.beatsaber/Mods/CustomModels/ReeSabers/"
     }
   ]
 }

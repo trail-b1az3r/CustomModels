@@ -29,6 +29,9 @@ PROPERTY_ID(SizeParams);
 bool CustomModels::ShouldColor(UnityEngine::Material* material) {
     if (!material)
         return false;
+    // materials this mod generates (ReeSabers blades) and wants coloured
+    if (material->name->Contains("_cmcolor"))
+        return true;
     for (auto& property : {CustomModels::Material::CustomColors, CustomModels::Material::Glow, CustomModels::Material::Bloom}) {
         if (material->HasFloat(property))
             return material->GetFloat(property) > 0;

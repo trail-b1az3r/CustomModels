@@ -27,7 +27,7 @@ extern "C" void setup(CModInfo* info) {
     *info = modInfo.to_c();
 
     std::filesystem::path dataFolder = getDataDir(MOD_ID);
-    for (auto& subfolder : {"Sabers", "Notes", "Walls", "Legacy", "Zips", "Cache"}) {
+    for (auto& subfolder : {"Sabers", "Notes", "Walls", "Legacy", "Zips", "Cache", "ReeSabers"}) {
         auto path = dataFolder / subfolder;
         if (!direxists(path.string()))
             mkpath(path.string());
@@ -69,6 +69,7 @@ extern "C" void late_load() {
     CustomModels::Converter::RecoverInterruptedConversion(modelFolder);
 
     CustomModels::LoadDefaults();
+    CustomModels::RemoveTrailPackages();
     CustomModels::LoadManifests();
     CustomModels::CleanBundleCache();
     CustomModels::LoadSelections();
@@ -77,13 +78,13 @@ extern "C" void late_load() {
     // This used to run here, on the main thread, before the game had even
     // finished starting: with a few large models it took long enough (and
     // enough memory) for the game to be killed on every launch. Converted
-    // models and their .weeee... trail packages appear once it finishes.
+    // models appear once it finishes.
     CustomModels::Converter::ConvertAllAsync(modelFolder, false, [](CustomModels::Converter::BatchResult result) {
         if (result.converted || result.failed)
             logger.info("startup conversion: {} converted, {} failed", result.converted, result.failed);
         for (auto const& error : result.errors)
             logger.warn("startup model conversion: {}", error);
-        if (result.converted > 0) {
+        if (result.converted > 0 || result.changed > 0) {
             CustomModels::LoadManifests();
             CustomModels::SelectionSettings::RefreshIfCreated();
         }

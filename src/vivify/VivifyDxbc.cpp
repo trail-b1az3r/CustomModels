@@ -1171,6 +1171,7 @@ struct MappedTexture {
   int coordinateComponents = 0;
   bool comparison = false;  // declared as a shadow sampler
   bool multisample = false;
+  bool singleLayerArray = false;
 };
 
 // A read/write resource: a D3D UAV, or a structured/raw shader resource. These
@@ -1235,6 +1236,18 @@ class GlslEmitter {
   std::string DestName(Operand const& operand, uint8_t& mask);
   void WriteDest(Instruction const& instruction, Operand const& dest, std::string const& expression);
   void Line(std::string const& text);
+  // EmitVertex, preceded for a right-eye copy by the move into that eye.
+  void EmitVertexLine() {
+    if (EyeCopyActive()) {
+      Line("if (vivify_EyeCopy != 0) gl_Position = vivify_LeftToRight * gl_Position;");
+      Line("gl_Layer = vivify_EyeCopy;");
+    }
+    Line("EmitVertex();");
+  }
+  bool EyeCopyActive() const {
+    return _options.multiview && _options.geometryRightEyeCopy && _program.stage == Stage::Geometry;
+  }
+  uint32_t _gsInvocations = 1;
 
   MappedTexture const* TextureFor(Operand const& resource);
   MappedStorage const* StorageFor(Operand const& operand);
@@ -1515,7 +1528,8 @@ bool GlslEmitter::BuildConstantBuffers() {
         entry.scalarDeclaration = columns == 1;
         entry.declaration = "uniform " + VecType(static_cast<int>(columns), prefix) + " " +
                             entry.name + ";";
-        if (_options.multiview && variable.name == "unity_StereoEyeIndex" && columns == 1) {
+        if ((_options.multiview || _options.singleViewStereoEye >= 0) &&
+            variable.name == "unity_StereoEyeIndex" && columns == 1) {
           // Single-pass (double-wide) stereo, what PC Beat Saber used before
           // 1.29.4, draws each eye separately and tells the shader which one
           // through this uniform. Under multiview both eyes are one draw and
@@ -1634,10 +1648,16 @@ bool GlslEmitter::BuildResources() {
     MappedTexture texture;
     texture.name = binding.name;
     texture.dimension = binding.dimension;
+    if ((binding.dimension == 5 || binding.dimension == 7) &&
+        std::find(_options.singleViewTextures.begin(), _options.singleViewTextures.end(), binding.name) !=
+            _options.singleViewTextures.end()) {
+      texture.dimension = binding.dimension == 5 ? 4 : 6;
+      texture.singleLayerArray = true;
+    }
     texture.comparison = comparisonTextures.count(binding.bindPoint) != 0;
 
     std::string shape;
-    switch (binding.dimension) {
+    switch (texture.dimension) {
       case 4: shape = "2D"; texture.coordinateComponents = 2; break;
       case 5: shape = "2DArray"; texture.coordinateComponents = 3; break;
       case 6:
@@ -1725,8 +1745,8 @@ bool GlslEmitter::BuildSignatures() {
   if (stage == Stage::Hull || stage == Stage::Domain) {
     // A hull shader is not one program: it is a control-point phase plus fork
     // and join phases with their own instruction streams and their own
-    // register spaces. Translating it wrong would be worse than not translating
-    // it, and no Vivify map has ever needed one on this target.
+    // register spaces. These stages occur in real maps (including Yoi's grass).
+    // Report their retained DirectX stages separately from linked VS/FS/GS.
     Fail("tessellation (" + std::string(StageName(stage)) +
          ") programs are not translated; the shader keeps its DirectX programs");
     return false;
@@ -1830,15 +1850,23 @@ bool GlslEmitter::BuildSignatures() {
           }
           continue;
         }
-        if (_options.multiview) {
-          // A geometry stage under multiview: the views route the primitive,
-          // and a gl_Layer write would override them, putting every
-          // primitive in the layer the program computed -- one eye only
-          // (grass in the left eye, 0.15.1). The write lands in a dummy.
+        if (_options.singleViewStereoEye >= 0) {
+          // A donor drawing into one ordinary 2D eye target must not route
+          // that output to array layer 1. Native multiview uses upstream's
+          // layer routing below; explicit-eye donors keep ordinary output.
           _writesRTArrayIndex = true;
           _declarations += "vec4 vivify_RTArrayIndexOut;\n";
           continue;
         }
+        // A geometry stage writes the layer the program computed for its eye,
+        // under multiview too (0.15.11). OVR_multiview leaves a geometry stage
+        // undefined; on the Quest's driver it runs, and its primitives went to
+        // the left eye whatever it did: with gl_Layer = 0 before 0.15.1
+        // (the eye came from an instance ID that was never remapped), and with
+        // no layer write after it (the driver then uses layer 0). Since 0.15.4
+        // the vertex stage's instance ID carries the view, so the eye the
+        // program computes is the right one, and writing it is what routes
+        // each primitive to its eye.
         if (!Require(320, "SV_RenderTargetArrayIndex")) return false;
         continue;  // gl_Layer
       case kSvClipDistance:
@@ -1965,6 +1993,7 @@ bool GlslEmitter::BuildStageDeclarations() {
       }
       case OP_DCL_GS_INSTANCE_COUNT:
         if (!instruction.extra.empty() && instruction.extra[0] > 1) {
+          _gsInvocations = instruction.extra[0];
           _declarations += "layout(invocations = " + std::to_string(instruction.extra[0]) + ") in;\n";
         }
         break;
@@ -2693,8 +2722,8 @@ bool GlslEmitter::EmitInstruction(Instruction const& instruction) {
 
   // ---- texture fetches ----------------------------------------------------
   auto emitSample = [&](char const* function, char const* offsetFunction, int extraOperand,
-                        bool comparison) {
-    if (operands.size() < 4) {
+                        bool comparison, bool levelZero = false) {
+    if (operands.size() < (comparison ? 5u : 4u)) {
       Fail("a texture fetch with too few operands");
       return;
     }
@@ -2713,6 +2742,28 @@ bool GlslEmitter::EmitInstruction(Instruction const& instruction) {
       Fail("'" + OpcodeName(opcode) + "' filters texture '" + texture->name +
            "', which GLSL ES can only fetch by texel");
       return;
+    }
+    bool const implicitArrayOffset = comparison && !levelZero && texture->dimension == 5 && instruction.hasSampleOffsets;
+    if (implicitArrayOffset) {
+      // Core ES has no textureOffset(sampler2DArrayShadow, ...). Preserve
+      // implicit fragment LOD through its explicit-gradient offset overload;
+      // non-fragment implicit sampling uses the base image instead.
+      function = "textureGrad"; offsetFunction = "textureGradOffset";
+    }
+    if (levelZero) {
+      // sample_c_lz ignores derivatives. Ordinary texture() would choose a
+      // different mip as the screen/camera moves. The 2D shadow overload has
+      // explicit LOD; array/cube shadow overloads use zero gradients to select
+      // the base image without requiring texture_shadow_lod extensions.
+      if (texture->dimension == 4) {
+        function = "textureLod"; offsetFunction = "textureLodOffset";
+      } else if (texture->dimension == 5 || texture->dimension == 9) {
+        function = "textureGrad";
+        offsetFunction = texture->dimension == 5 ? "textureGradOffset" : nullptr;
+      } else {
+        Fail("level-zero comparison on this texture shape has no core GLSL ES form");
+        return;
+      }
     }
     int coordinateComponents = texture->coordinateComponents;
     if (comparison) {
@@ -2748,6 +2799,25 @@ bool GlslEmitter::EmitInstruction(Instruction const& instruction) {
     } else {
       call += SrcFloat(operands[1], static_cast<uint8_t>((1u << coordinateComponents) - 1u));
     }
+    if (levelZero) {
+      if (texture->dimension == 4) call += ", 0.0";
+      else {
+        auto const zero = texture->dimension == 9 ? "vec3(0.0)" : "vec2(0.0)";
+        call += std::string(", ") + zero + ", " + zero;
+      }
+    } else if (implicitArrayOffset) {
+      if (_program.stage == Stage::Pixel) {
+        auto const uv = SrcFloat(operands[1], 0x3);
+        call += ", dFdx(" + uv + "), dFdy(" + uv + ")";
+      } else call += ", vec2(0.0), vec2(0.0)";
+    }
+    // textureOffset(..., offset, bias) differs from
+    // textureLodOffset(..., lod, offset). Preserve each overload's order.
+    int offsetComponents = texture->coordinateComponents;
+    if (texture->dimension == 5 || texture->dimension == 7) offsetComponents = 2;
+    if (texture->dimension == 10) offsetComponents = 3;
+    auto const offset = SampleOffsetArgument(instruction, offsetComponents);
+    if (opcode == OP_SAMPLE_B) call += offset;
     if (extraOperand >= 0) {
       if (operands.size() <= static_cast<size_t>(extraOperand)) {
         Fail("a texture fetch is missing its lod/bias operand");
@@ -2758,11 +2828,7 @@ bool GlslEmitter::EmitInstruction(Instruction const& instruction) {
     // The offset is a separate argument in GLSL and rides on the instruction
     // in DXBC. Its component count follows the texture's addressable
     // dimensions, not the coordinate's -- an array layer takes no offset.
-    int offsetComponents = texture->coordinateComponents;
-    if (texture->dimension == 5) offsetComponents = 2;   // Texture2DArray
-    if (texture->dimension == 7) offsetComponents = 2;   // Texture2DMSArray
-    if (texture->dimension == 10) offsetComponents = 3;  // TextureCubeArray
-    call += SampleOffsetArgument(instruction, offsetComponents);
+    if (opcode != OP_SAMPLE_B) call += offset;
     call += ")";
 
     uint8_t const mask = destMask();
@@ -2776,7 +2842,7 @@ bool GlslEmitter::EmitInstruction(Instruction const& instruction) {
   };
 
   auto emitGather = [&](bool comparison) {
-    if (operands.size() < 4) {
+    if (operands.size() < (comparison ? 5u : 4u)) {
       Fail("a gather4 with too few operands");
       return;
     }
@@ -2799,6 +2865,9 @@ bool GlslEmitter::EmitInstruction(Instruction const& instruction) {
     std::string call = instruction.hasSampleOffsets ? "textureGatherOffset(" : "textureGather(";
     call += texture->name + ", " +
             SrcFloat(operands[1], static_cast<uint8_t>((1u << texture->coordinateComponents) - 1u));
+    // Shadow gather overloads take their comparison before the texel offset;
+    // non-shadow overloads take the selected channel after it.
+    if (comparison) call += ", " + ScalarFloat(operands[operands.size() - 1]);
     if (instruction.hasSampleOffsets) {
       int offsetComponents = texture->coordinateComponents;
       if (texture->dimension == 5) offsetComponents = 2;   // Texture2DArray
@@ -2808,9 +2877,7 @@ bool GlslEmitter::EmitInstruction(Instruction const& instruction) {
       }
       call += SampleOffsetArgument(instruction, offsetComponents);
     }
-    if (comparison) {
-      call += ", " + ScalarFloat(operands[operands.size() - 1]);
-    } else {
+    if (!comparison) {
       // Without a comparison, the channel gathered is the resource operand's
       // first swizzle slot: gather4 reads one channel of four neighbouring
       // texels, and the swizzle is how D3D says which.
@@ -3405,10 +3472,7 @@ bool GlslEmitter::EmitInstruction(Instruction const& instruction) {
       break;
     case OP_SAMPLE_C: emitSample("texture", "textureOffset", -1, true); break;
     case OP_SAMPLE_C_LZ:
-      // There is no textureLod for a 2D shadow sampler in GLSL ES, and
-      // sample_c_lz always reads mip zero. In a fragment shader the ordinary
-      // fetch is the closest thing and is what Unity's own translator emits.
-      emitSample("texture", "textureOffset", -1, true);
+      emitSample("texture", "textureOffset", -1, true, true);
       break;
     case OP_SAMPLE_D: {
       if (operands.size() < 6) {
@@ -3519,7 +3583,7 @@ bool GlslEmitter::EmitInstruction(Instruction const& instruction) {
         if (i < sizeComponents) {
           components[i] = sizeComponents == 1 ? size : size + "." + kComponentNames[i];
         } else {
-          components[i] = i == 3 ? "1" : "0";
+          components[i] = (i == 3 || (i == 2 && texture->singleLayerArray)) ? "1" : "0";
         }
       }
       uint8_t const mask = destMask();
@@ -3725,7 +3789,7 @@ bool GlslEmitter::EmitInstruction(Instruction const& instruction) {
     // ---- geometry shader output ---------------------------------------------
     case OP_EMIT:
     case OP_EMIT_STREAM:
-      Line("EmitVertex();");
+      EmitVertexLine();
       break;
     case OP_CUT:
     case OP_CUT_STREAM:
@@ -3733,7 +3797,7 @@ bool GlslEmitter::EmitInstruction(Instruction const& instruction) {
       break;
     case OP_EMITTHENCUT:
     case OP_EMITTHENCUT_STREAM:
-      Line("EmitVertex();");
+      EmitVertexLine();
       Line("EndPrimitive();");
       break;
 
@@ -3854,6 +3918,11 @@ bool GlslEmitter::EmitBody() {
 
 GlslResult GlslEmitter::Run() {
   GlslResult result;
+  if (_options.singleViewStereoEye < -1 || _options.singleViewStereoEye > 1 ||
+      (_options.multiview && _options.singleViewStereoEye >= 0)) {
+    result.error = "singleViewStereoEye must be -1, 0 or 1 and cannot be combined with multiview";
+    return result;
+  }
   if (!_program.ok) {
     result.error = _program.error.empty() ? "the program did not parse" : _program.error;
     return result;
@@ -3906,7 +3975,11 @@ GlslResult GlslEmitter::Run() {
   }
   if (_usedVertexID) addPrologue("ivec4 vVertexID = ivec4(gl_VertexID);");
   if (_usedInstanceID) {
-    if (_options.multiview && (_stereoInstanced || (_options.stereoInstancedProgram && _program.stage == Stage::Vertex))) {
+    bool const spi = _stereoInstanced || (_options.stereoInstancedProgram && _program.stage == Stage::Vertex);
+    if (_options.singleViewStereoEye >= 0 && spi) {
+      addPrologue("ivec4 vInstanceID = ivec4(gl_InstanceID * 2 + " +
+                  std::to_string(_options.singleViewStereoEye) + ");");
+    } else if (_options.multiview && spi) {
       // One multiview draw per real instance stands in for SPI's two, so the
       // SPI numbering is rebuilt: eye in bit 0, real instance above it.
       addPrologue("ivec4 vInstanceID = ivec4(gl_InstanceID * 2 + int(gl_ViewID_OVR));");
@@ -3915,10 +3988,14 @@ GlslResult GlslEmitter::Run() {
     }
   }
   if (!_stereoEyeIndexType.empty()) {
-    addPrologue("unity_StereoEyeIndex = " + _stereoEyeIndexType + "(gl_ViewID_OVR);");
+    std::string const eye = _options.singleViewStereoEye >= 0
+                                ? std::to_string(_options.singleViewStereoEye) : "gl_ViewID_OVR";
+    addPrologue("unity_StereoEyeIndex = " + _stereoEyeIndexType + "(" + eye + ");");
   }
   if (_usedRTArrayIndexIn) {
-    if (!_options.multiview) {
+    if (_options.singleViewStereoEye >= 0) {
+      addPrologue("ivec4 vRTArrayIndex = ivec4(" + std::to_string(_options.singleViewStereoEye) + ");");
+    } else if (!_options.multiview) {
       addPrologue("ivec4 vRTArrayIndex = ivec4(0);");
     } else if (_program.stage == Stage::Geometry) {
       addPrologue("ivec4 vRTArrayIndex = ivec4(vivify_ViewIndex[0]);");
@@ -3929,6 +4006,20 @@ GlslResult GlslEmitter::Run() {
   if (_emitViewIndexVarying) addPrologue("vivify_ViewIndex = int(gl_ViewID_OVR);");
   if (_usedPrimitiveID) addPrologue("ivec4 vPrimitiveID = ivec4(gl_PrimitiveID);");
   if (_usedSampleIndex) addPrologue("ivec4 vSampleIndex = ivec4(gl_SampleID);");
+  // The right-eye copy runs on a second invocation of its own; a stage that
+  // already instances itself keeps its invocations and gets no copy.
+  bool const eyeCopy = EyeCopyActive() && _gsInvocations <= 1;
+  if (EyeCopyActive()) {
+    if (eyeCopy) {
+      addPrologue("int vivify_EyeCopy = gl_InvocationID;");
+      std::string const cb = "vivify_cb_UnityStereoGlobals";
+      addPrologue("mat4 vivify_LeftToRight = mat4(" + cb + "[28], " + cb + "[29], " + cb + "[30], " + cb +
+                  "[31]) * inverse(mat4(" + cb + "[24], " + cb + "[25], " + cb + "[26], " + cb + "[27]));");
+    } else {
+      addPrologue("int vivify_EyeCopy = 0;");
+      addPrologue("mat4 vivify_LeftToRight = mat4(1.0);");
+    }
+  }
   if (_usedGsInstanceID) {
     addPrologue("ivec4 vGsInstanceID = ivec4(gl_InvocationID);");
   }
@@ -3976,9 +4067,29 @@ GlslResult GlslEmitter::Run() {
     source += "#extension GL_OVR_multiview2 : require\n";
     if (_program.stage == Stage::Vertex) source += "layout(num_views = 2) in;\n";
   }
+  if (_options.multiview && _program.stage == Stage::Geometry) {
+    // A geometry stage in a two-eye program (0.15.8). OVR_multiview alone
+    // forbids one; EXT_multiview_tessellation_geometry_shader allows it, on
+    // the condition that the geometry shader declares the same view count as
+    // the vertex shader. Without the declaration the program is not a valid
+    // multiview program: grass, fur and wireframes drew in the left eye only,
+    // or not at all. Where the driver has the extension the stage now runs
+    // once per view; where it does not, the source is as it was.
+    source += "#extension GL_OVR_multiview2 : enable\n";
+    source += "#extension GL_EXT_multiview_tessellation_geometry_shader : enable\n";
+    source += "#ifdef GL_EXT_multiview_tessellation_geometry_shader\n";
+    source += "layout(num_views = 2) in;\n";
+    source += "#endif\n";
+  }
   source += "precision highp float;\n";
   source += "precision highp int;\n";
   source += _declarations;
+  if (eyeCopy) {
+    source += "layout(invocations = 2) in;\n";
+    if (std::find(_uniformNames.begin(), _uniformNames.end(), "UnityStereoGlobals") == _uniformNames.end()) {
+      source += "layout(std140) uniform UnityStereoGlobals { vec4 vivify_cb_UnityStereoGlobals[68]; };\n";
+    }
+  }
   source += immediateBuffer;
   // Subroutines have to be able to reach the temps, and DXBC gives them one
   // shared register file rather than a stack frame, so the registers are file

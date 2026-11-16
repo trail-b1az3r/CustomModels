@@ -8,6 +8,12 @@
 #include "loading.hpp"
 #include "selection.hpp"
 
+#include <memory>
+
+namespace CustomModels::Ree {
+    struct Loaded;
+}
+
 namespace CustomModels {
     struct Trail {
         TrailInfo info;
@@ -24,6 +30,8 @@ namespace CustomModels {
         bool trailSelection = false;
         std::vector<Trail> leftTrails;
         std::vector<Trail> rightTrails;
+        // set while a ReeSabers preset is selected instead of a package
+        std::shared_ptr<Ree::Loaded> ree;
 
         Saber(bool trailSelection = false) : trailSelection(trailSelection) {}
 
@@ -31,6 +39,7 @@ namespace CustomModels {
         bool ParseInfo(std::string const& file) override;
         std::string ObjectName() override;
         void PostLoad() override;
+        bool LoadSpecial(std::string const& file) override;
     };
 
     extern int const SaberLayer;

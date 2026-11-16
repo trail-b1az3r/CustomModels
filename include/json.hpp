@@ -25,6 +25,10 @@ namespace CustomModels {
         // cross-compiled, and the translated instancing variants misplace
         // copies on Quest, so instancing is turned off before use.
         VALUE_DEFAULT(bool, fromPc, false);
+        // revision of the original-mod compatibility pass the bundle went
+        // through (0: none), and the PC file it was converted from
+        VALUE_DEFAULT(int, questCompat, 0);
+        VALUE_DEFAULT(std::string, pcSource, "");
     };
 
     DECLARE_JSON_STRUCT(NoteInfo) {
@@ -37,6 +41,8 @@ namespace CustomModels {
         VALUE_DEFAULT(bool, isMirrorable, false);
         VALUE_DEFAULT(bool, isLegacy, false);
         VALUE_DEFAULT(bool, fromPc, false);
+        VALUE_DEFAULT(int, questCompat, 0);
+        VALUE_DEFAULT(std::string, pcSource, "");
     };
 
     DECLARE_JSON_STRUCT(WallInfo) {
@@ -60,7 +66,6 @@ namespace CustomModels {
 
     DECLARE_JSON_STRUCT(Manifest) {
         VALUE(std::string, androidFileName);
-        VALUE_DEFAULT(std::string, bundleSource, "");
         VALUE(Descriptor, descriptor);
         VALUE(UnparsedJSON, config);
     };

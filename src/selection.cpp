@@ -10,6 +10,7 @@
 #include "metacore/shared/operators.hpp"
 #include "metacore/shared/strings.hpp"
 #include "note.hpp"
+#include "reesaber.hpp"
 #include "saber.hpp"
 #include "settings.hpp"
 #include "wall.hpp"
@@ -22,6 +23,11 @@ void CustomModels::AssetInfo::Load(std::string const& file, std::function<void()
                 throw std::runtime_error("manifest not found");
             if (!ParseInfo(file))
                 throw std::runtime_error("failed to parse info");
+            if (LoadSpecial(file)) {
+                if (onDone)
+                    onDone();
+                return;
+            }
             asset.Load(file, ObjectName(), [this, onDone](bool changed, bool error) {
                 if (error)
                     SetDefault();
@@ -226,13 +232,17 @@ static std::set<std::string> StoredCovers() {
 }
 
 static std::vector<std::string> const Extensions = {".whacker", ".cyoob", ".box"};
-static constexpr char TrailPackageExtension[] = ".weeeeeeeeeeeeeeeeeeeee";
 
 static bool HasExtension(std::string const& file, std::string const& wanted) {
     auto extension = std::filesystem::path(file).extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return extension == wanted;
+}
+
+// sabers: Quest .whacker packages and ReeSabers presets
+static bool IsSaberFile(std::string const& file) {
+    return HasExtension(file, Extensions[0]) || CustomModels::Ree::IsPresetFile(file);
 }
 
 struct FileListItem : CustomModels::ListItem {
@@ -251,9 +261,6 @@ struct FileListItem : CustomModels::ListItem {
         auto const& name = it->second.descriptor.objectName;
         if (name.empty())
             return std::filesystem::path(file).stem().string();
-        // sabers listed for their trail are marked as such
-        if (CustomModels::SettingsCoordinator::GetInstance()->trail && HasExtension(file, ".whacker"))
-            return name + " (trail)";
         return name;
     }
     std::string Author() override {
@@ -294,31 +301,10 @@ struct FileListItem : CustomModels::ListItem {
                 break;
             }
         }
-        // a trail package is useless without its saber, remove those too
-        std::vector<std::string> deleting = {file};
-        for (auto const& [other, manifest] : CustomModels::files) {
-            if (other != file && !manifest.bundleSource.empty() &&
-                (std::filesystem::path(other).parent_path() / manifest.bundleSource).string() == file)
-                deleting.emplace_back(other);
-        }
-        for (auto const& path : deleting) {
-            if (path == file)
-                continue;
-            for (int i = 0; i <= (int) CustomModels::Selection::SelectionMax; i++) {
-                auto& model = GetModelConfig(i);
-                if (model == path) {
-                    model = "";
-                    changed = true;
-                    CustomModels::assets[(CustomModels::Selection) i]->SetDefault();
-                }
-            }
-        }
         if (changed)
             getConfig().Save();
-        for (auto const& path : deleting) {
-            std::error_code ec;
-            std::filesystem::remove(path, ec);
-        }
+        std::error_code ec;
+        std::filesystem::remove(file, ec);
         CustomModels::LoadManifests();
     }
     bool Deletable() override { return true; }
@@ -355,30 +341,14 @@ static void RefreshListItems(int modelType, bool trail, bool menu) {
     auto unsorted = listItems.size();
 
     auto remove = StoredCovers();
-    if (modelType == 0 && trail) {
-        // Any trail can be used with any saber: the trail list holds every
-        // trail package plus every saber (for its trail). A saber that already
-        // has a trail package is listed once, through the package.
-        std::set<std::string> linked;
-        for (auto const& [file, manifest] : CustomModels::files) {
-            if (HasExtension(file, TrailPackageExtension) && !manifest.bundleSource.empty())
-                linked.emplace((std::filesystem::path(file).parent_path() / manifest.bundleSource).string());
-        }
-        for (auto const& [file, _] : CustomModels::files) {
-            bool const package = HasExtension(file, TrailPackageExtension);
-            bool const saber = HasExtension(file, Extensions[0]);
-            if (!package && !(saber && !linked.contains(file)))
-                continue;
-            listItems.emplace_back(new FileListItem(file));
-            remove.erase(file);
-        }
-    } else {
-        for (auto const& [file, _] : CustomModels::files) {
-            if (!HasExtension(file, Extensions[modelType]))
-                continue;
-            listItems.emplace_back(new FileListItem(file));
-            remove.erase(file);
-        }
+    // Any saber's trail can be used with any saber, so the trail list holds
+    // the same models as the saber list.
+    for (auto const& [file, _] : CustomModels::files) {
+        bool const wanted = modelType == 0 ? IsSaberFile(file) : HasExtension(file, Extensions[modelType]);
+        if (!wanted)
+            continue;
+        listItems.emplace_back(new FileListItem(file));
+        remove.erase(file);
     }
     for (auto const& file : remove) {
         UnityEngine::Object::Destroy(fileCovers[file]->texture);

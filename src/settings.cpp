@@ -316,8 +316,7 @@ void SelectionSettings::convertAllClicked() {
         for (auto const& e : result.errors)
             logger.error("  {}", e);
 
-        // Conversion creates both the saber archive and its .weeeee... trail
-        // sidecar. Refresh the manifest index before rebuilding either picker.
+        // refresh the index before rebuilding the pickers
         LoadManifests();
         LoadSelections([]() { SelectionSettings::RefreshIfCreated(); });
     });

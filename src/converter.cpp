@@ -2,25 +2,43 @@
 
 #include "beatsaber-hook/shared/utils/utils.h"
 #include "bsml/shared/BSML/MainThreadScheduler.hpp"
+#include "compat/QuestCompat.hpp"
+#include "json.hpp"
 #include "main.hpp"
 #include "vivify/VivifyBundleConvert.hpp"
 #include "zip.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <cstring>
-#include <thread>
-#include <chrono>
 #include <cctype>
+#include <chrono>
+#include <cstring>
 #include <fstream>
+#include <map>
 #include <set>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
 namespace CustomModels::Converter {
 namespace {
+
+constexpr char kAndroidFileName[] = "model.bundle";
+constexpr char kFailedSuffix[] = ".failed";
+constexpr char kGuardName[] = ".converting";
+constexpr char kRevisionName[] = ".converter-revision";
+constexpr char kOriginalsFolder[] = "Originals";
+
+std::string Lower(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return value;
+}
+
+std::string LowerExtension(std::filesystem::path const& path) {
+    return Lower(path.extension().string());
+}
 
 // One-line summary of a conversion, built from the counters Vivify reports.
 std::string Describe(Vivify::BundleConvert::ShaderConversion const& conversion) {
@@ -33,59 +51,48 @@ std::string Describe(Vivify::BundleConvert::ShaderConversion const& conversion) 
     return summary;
 }
 
-// Write a minimal package.json descriptor for a converted Quest model.
-std::string MakePackageJson(std::string const& objectName, std::string const& author,
-                            std::string const& description, std::string const& androidFileName,
-                            std::string const& configJson, std::string const& bundleSource = "") {
-    // Escape backslashes and quotes for safe embedding.
-    auto escape = [](std::string const& s) {
-        std::string out;
-        out.reserve(s.size() + 2);
-        for (char c : s) {
-            if (c == '\\' || c == '"') out.push_back('\\');
-            out.push_back(c);
-        }
-        return out;
-    };
+std::string Escape(std::string const& s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    for (char c : s) {
+        if (c == '\\' || c == '"')
+            out.push_back('\\');
+        if (static_cast<unsigned char>(c) < 0x20)
+            continue;
+        out.push_back(c);
+    }
+    return out;
+}
+
+// package.json for a converted model. Every field the original CustomModels
+// reads is present; the extra ones (fromPc, questCompat, pcSource) are
+// ignored by it.
+std::string MakePackageJson(std::string const& objectName, std::string const& configJson) {
     return "{\n"
-           "  \"androidFileName\": \"" +
-           escape(androidFileName) + "\",\n" +
-           (bundleSource.empty() ? "" : "  \"bundleSource\": \"" + escape(bundleSource) + "\",\n") +
+           "  \"androidFileName\": \"" + std::string(kAndroidFileName) + "\",\n"
            "  \"descriptor\": {\n"
-           "    \"author\": \"" +
-           escape(author) + "\",\n"
-           "    \"objectName\": \"" +
-           escape(objectName) + "\",\n"
-           "    \"description\": \"" +
-           escape(description) + "\",\n"
+           "    \"author\": \"- PC model -\",\n"
+           "    \"objectName\": \"" + Escape(objectName) + "\",\n"
+           "    \"description\": \"Converted from PC bundle\",\n"
            "    \"coverImage\": \"thumbnail.png\"\n"
            "  },\n"
-           "  \"config\": " +
-           (configJson.empty() ? "{}" : configJson) + "\n"
+           "  \"config\": " + configJson + "\n"
            "}\n";
 }
 
-// The config CustomModels needs to load a converted PC model. Everything is
-// detected at load time where it can be, so these only say what a converted
-// model is guaranteed to be: a custom model (not the game's legacy Quest
-// container format) with all of its own parts.
-std::string TrailPackageConfig() {
-    // The trail selector loads this package as a Saber asset so the existing
-    // TrailInfo/TrailObject discovery path can retain all Unity dependencies.
-    return R"({"hasTrail":true,"keepFakeGlow":false,"isLegacy":false,"fromPc":true})";
-}
-
-constexpr char kTrailPackageExtension[] = ".weeeeeeeeeeeeeeeeeeeee";
-
-std::string ConfigFor(PcModelType type) {
+// legacyForOriginal: the bundle was made to load in the original mod as a
+// legacy model (_CustomSaber / _CustomBloq with its parts on the root).
+std::string ConfigFor(PcModelType type, bool legacyForOriginal, int compatRevision, std::string const& pcSource) {
+    std::string const common = std::string(",\"isLegacy\":") + (legacyForOriginal ? "true" : "false") +
+                               ",\"fromPc\":true,\"questCompat\":" + std::to_string(compatRevision) + ",\"pcSource\":\"" +
+                               Escape(pcSource) + "\"}";
     switch (type) {
         case PcModelType::Saber:
             // PC trails are found at load time (see saber.cpp), and a saber
-            // whose trail cannot be found falls back to the default trail
-            // rather than having none.
-            return R"({"hasTrail":true,"keepFakeGlow":false,"isLegacy":false,"fromPc":true})";
+            // whose trail cannot be found falls back to the default trail.
+            return R"({"hasTrail":true,"keepFakeGlow":false)" + common;
         case PcModelType::Block:
-            return R"({"hasDebris":false,"hasBomb":false,"hasSlider":false,"showArrows":false,"isMirrorable":true,"isLegacy":false,"fromPc":true})";
+            return R"({"hasDebris":false,"hasBomb":false,"hasSlider":false,"showArrows":false,"isMirrorable":true)" + common;
         default:
             return "{}";
     }
@@ -104,21 +111,41 @@ std::string DefaultThumbnailPng() {
 }
 
 // Choose an output stem that does not collide with an existing Quest model.
-// MetaCore::Strings::UniqueFileName considers every file in the directory,
-// including the PC source that has not been removed yet, which would name the
-// output "Model_1" even though there is no "Model.cyoob" in the way.
 std::string UniqueStem(std::string const& stem, std::filesystem::path const& folder, std::string const& extension) {
     std::error_code ec;
     std::string candidate = stem;
-    auto exists = [&](std::string const& value) {
-        if (std::filesystem::exists(folder / (value + extension), ec))
-            return true;
-        return extension == ".whacker" &&
-               std::filesystem::exists(folder / (value + kTrailPackageExtension), ec);
-    };
-    for (int i = 1; exists(candidate); i++)
+    for (int i = 1; std::filesystem::exists(folder / (candidate + extension), ec); i++)
         candidate = stem + "_" + std::to_string(i);
     return candidate;
+}
+
+std::filesystem::path UniquePath(std::filesystem::path const& folder, std::filesystem::path const& name) {
+    std::error_code ec;
+    auto stem = name.stem().string();
+    auto extension = name.extension().string();
+    auto candidate = folder / name;
+    for (int i = 1; std::filesystem::exists(candidate, ec); i++)
+        candidate = folder / (stem + "_" + std::to_string(i) + extension);
+    return candidate;
+}
+
+// Makes the converted bundle loadable by the original CustomModels as well
+// (see compat/QuestCompat.hpp). Returns whether the model can be marked legacy
+// for it. A failure here never fails the conversion: the bundle just stays
+// the way this fork alone can load it.
+bool MakeCompatible(std::filesystem::path const& bundle, PcModelType type, std::string& note) {
+    auto options = Compat::OptionsForOriginalMod(type == PcModelType::Saber ? "saber" : "note");
+    auto compat = Compat::MakeQuestCompatible(bundle.string(), options);
+    if (!compat.ok) {
+        note = "original-mod compatibility pass failed: " + compat.message;
+        return false;
+    }
+    note = compat.message;
+    bool const legacy = compat.rootFound && (type == PcModelType::Saber || compat.partsOnRoot);
+    if (!legacy)
+        note += type == PcModelType::Block ? "; note parts are not all on the root, so the original mod will skip it instead of loading it"
+                                           : "; root prefab not identified, so the original mod will skip it";
+    return legacy;
 }
 
 }  // namespace
@@ -161,6 +188,10 @@ ConvertResult ConvertBundleToAndroid(std::string const& sourcePath, std::string 
     options.separateStereoVariants = false;
     options.splitUnity2019 = false;
     options.singleViewOnly = false;
+    // geometry-stage effects (fur, grass, wireframes) draw in both eyes
+    options.geometryRightEyeCopy = true;
+    // GPU-instancing variants stay translated (skipQuestUnusedVariants off):
+    // the original CustomModels keeps instancing on for imported materials.
 
     auto conversion = Vivify::BundleConvert::ConvertShadersToGles(sourcePath, destPath, options);
     switch (conversion.status) {
@@ -170,15 +201,9 @@ ConvertResult ConvertBundleToAndroid(std::string const& sourcePath, std::string 
             break;
         case Vivify::BundleConvert::Status::AlreadyAndroid: {
             // Copy it through: the caller wants a Quest bundle either way.
-            std::ifstream in(sourcePath, std::ios::binary);
-            std::ofstream out(destPath, std::ios::binary);
-            if (!in.is_open() || !out.is_open()) {
-                result.message = "bundle is already Android but could not be copied";
-                return result;
-            }
-            out << in.rdbuf();
-            out.close();
-            if (!out) {
+            std::error_code ec;
+            std::filesystem::copy_file(sourcePath, destPath, std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) {
                 result.message = "bundle is already Android but could not be copied";
                 return result;
             }
@@ -203,8 +228,8 @@ ConvertResult ConvertBundleToAndroid(std::string const& sourcePath, std::string 
     return result;
 }
 
-ConvertResult ConvertPcModelToQuest(std::string const& sourcePath, std::filesystem::path const& destFolder,
-                                    PcModelType type) {
+ConvertResult ConvertPcModelToQuest(std::string const& sourcePath, std::filesystem::path const& destFolder, PcModelType type,
+                                    std::filesystem::path const& replace) {
     ConvertResult result;
     if (type == PcModelType::Unknown) {
         result.message = "unrecognised PC model extension";
@@ -217,18 +242,15 @@ ConvertResult ConvertPcModelToQuest(std::string const& sourcePath, std::filesyst
 
     std::filesystem::path convertedBundle;
     std::filesystem::path temporaryQuest;
-    std::filesystem::path temporaryTrail;
     struct TemporaryFiles {
         std::filesystem::path& bundle;
         std::filesystem::path& quest;
-        std::filesystem::path& trail;
         ~TemporaryFiles() {
             std::error_code ec;
             if (!bundle.empty()) std::filesystem::remove(bundle, ec);
             if (!quest.empty()) std::filesystem::remove(quest, ec);
-            if (!trail.empty()) std::filesystem::remove(trail, ec);
         }
-    } cleanup{convertedBundle, temporaryQuest, temporaryTrail};
+    } cleanup{convertedBundle, temporaryQuest};
     try {
         std::error_code ec;
         std::filesystem::create_directories(destFolder, ec);
@@ -237,42 +259,36 @@ ConvertResult ConvertPcModelToQuest(std::string const& sourcePath, std::filesyst
             return result;
         }
 
-        // A fixed _converted.bundle name collides when multiple models are
-        // converted in one batch (or two conversion requests overlap).
         auto const nonce = std::chrono::steady_clock::now().time_since_epoch().count();
-        convertedBundle = destFolder / (std::filesystem::path(sourcePath).stem().string() +
-                                         ".converted-" + std::to_string(nonce) + ".bundle");
+        convertedBundle = destFolder / (std::filesystem::path(sourcePath).stem().string() + ".converted-" + std::to_string(nonce) + ".bundle");
         result = ConvertBundleToAndroid(sourcePath, convertedBundle.string());
         if (!result.ok)
             return result;
 
-        std::string const stem = UniqueStem(std::filesystem::path(sourcePath).stem().string(), destFolder,
-                                            QuestExtensionFor(type));
-        std::string const androidFileName = "model.bundle";
-        std::string const packageJson = MakePackageJson(stem, "- PC model -", "Converted from PC bundle",
-                                                        androidFileName, ConfigFor(type));
+        std::string compatNote;
+        bool const legacy = MakeCompatible(convertedBundle, type, compatNote);
+        logger.info("{}: {}", std::filesystem::path(sourcePath).filename().string(), compatNote);
 
-        // The converted bundle is streamed into the archive from disk rather
-        // than read into memory: it is uncompressed and can be very large.
-        std::error_code sizeError;
-        if (std::filesystem::file_size(convertedBundle, sizeError) == 0 || sizeError) {
-            result.ok = false;
-            result.message = "converted UnityFS bundle is empty or unreadable";
-            return result;
+        // Reconverting (after a converter update) replaces the earlier output
+        // in place, so selections that point at it keep working.
+        std::filesystem::path outputPath;
+        std::string stem;
+        if (!replace.empty()) {
+            outputPath = replace;
+            stem = replace.stem().string();
+        } else {
+            stem = UniqueStem(std::filesystem::path(sourcePath).stem().string(), destFolder, QuestExtensionFor(type));
+            outputPath = destFolder / (stem + QuestExtensionFor(type));
         }
 
-        // A trail package gets its own lightweight archive and selection entry.
-        // It references the paired .whacker bundle instead of duplicating it:
-        // trail meshes, materials, and endpoint transforms remain valid, while
-        // both selections share the same loaded Unity AssetBundle at runtime.
+        std::string const pcSource = std::filesystem::path(sourcePath).filename().string();
         std::vector<std::pair<std::string, std::string>> files;
-        files.emplace_back("package.json", packageJson);
+        files.emplace_back("package.json", MakePackageJson(stem, ConfigFor(type, legacy, Compat::kRevision, pcSource)));
         files.emplace_back("thumbnail.png", DefaultThumbnailPng());
+        // streamed from disk: the converted bundle can be very large
         std::vector<std::pair<std::string, std::string>> diskFiles;
-        diskFiles.emplace_back(androidFileName, convertedBundle.string());
+        diskFiles.emplace_back(kAndroidFileName, convertedBundle.string());
 
-        std::string const outputName = stem + QuestExtensionFor(type);
-        std::filesystem::path const outputPath = destFolder / outputName;
         temporaryQuest = outputPath.string() + ".tmp";
         std::filesystem::remove(temporaryQuest, ec);
         if (!WriteZipFile(temporaryQuest.string(), files, diskFiles)) {
@@ -280,17 +296,15 @@ ConvertResult ConvertPcModelToQuest(std::string const& sourcePath, std::filesyst
             result.message = "could not create a valid Quest model archive";
             return result;
         }
-
-        // Rename only after the complete zip has closed successfully. The
-        // original PC file is removed by the batch caller only after this.
         std::filesystem::rename(temporaryQuest, outputPath, ec);
         if (ec) {
             result.ok = false;
             result.message = "could not finalize Quest model archive: " + ec.message();
             return result;
         }
+        temporaryQuest.clear();
 
-        auto outputSize = std::filesystem::file_size(outputPath, ec);
+        auto const outputSize = std::filesystem::file_size(outputPath, ec);
         if (ec || outputSize == 0) {
             result.ok = false;
             result.message = "Quest model archive is empty or unreadable";
@@ -298,78 +312,29 @@ ConvertResult ConvertPcModelToQuest(std::string const& sourcePath, std::filesyst
             return result;
         }
 
-        if (type == PcModelType::Saber) {
-            std::string const trailName = stem + kTrailPackageExtension;
-            std::filesystem::path const trailPath = destFolder / trailName;
-            temporaryTrail = trailPath.string() + ".tmp";
-            std::filesystem::remove(temporaryTrail, ec);
-
-            std::vector<std::pair<std::string, std::string>> trailFiles;
-            trailFiles.emplace_back("package.json",
-                MakePackageJson(stem + " Trail", "- PC model -",
-                                "Trail-only selector linked to its paired saber bundle",
-                                "model.bundle", TrailPackageConfig(), outputName));
-            trailFiles.emplace_back("thumbnail.png", DefaultThumbnailPng());
-
-            if (!WriteZipFile(temporaryTrail.string(), trailFiles)) {
-                std::filesystem::remove(outputPath, ec);
-                result.ok = false;
-                result.message = "could not create the standalone trail selection package";
-                return result;
-            }
-            std::filesystem::rename(temporaryTrail, trailPath, ec);
-            if (ec) {
-                std::filesystem::remove(outputPath, ec);
-                result.ok = false;
-                result.message = "could not finalize trail package: " + ec.message();
-                return result;
-            }
-
-            auto const trailSize = std::filesystem::file_size(trailPath, ec);
-            if (ec || trailSize == 0) {
-                std::filesystem::remove(outputPath, ec);
-                std::filesystem::remove(trailPath, ec);
-                result.ok = false;
-                result.message = "trail package is empty or unreadable";
-                return result;
-            }
-            outputSize += trailSize;
-            result.message = "converted to " + outputName + " and " + trailName;
-        } else {
-            result.message = "converted to " + outputName;
-        }
-
         result.ok = true;
         result.outputBytes = static_cast<uint64_t>(outputSize);
+        result.message = "converted to " + outputPath.filename().string() + (legacy ? " (also loads in the original CustomModels)" : "");
     } catch (std::exception const& e) {
         result.ok = false;
         result.message = std::string("conversion failed: ") + e.what();
     }
-
     return result;
 }
 
 namespace {
 
-constexpr char kFailedSuffix[] = ".failed";
-constexpr char kGuardName[] = ".converting";
-
-std::string Lower(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    return value;
-}
-
 std::filesystem::path OutputFolderFor(PcModelType type, std::filesystem::path const& directory, std::filesystem::path const& modelRoot) {
     if (modelRoot.empty())
         return directory;
     // .bloq/.pixie can end up in Sabers or Legacy (manual copies, MBF, old
-    // installs). Writing the .cyoob next to them hid it: only Notes is
-    // indexed for notes, so the model "did not convert".
+    // installs). Only Notes is indexed for notes.
     return modelRoot / (type == PcModelType::Saber ? "Sabers" : "Notes");
 }
 
 // Renames a source that cannot be converted so it is not retried, and its
-// cost paid again, on every launch. "Convert All" retries these explicitly.
+// cost paid again, on every launch. Retried after a converter update or by
+// "Convert All".
 void MarkFailed(std::filesystem::path const& path) {
     std::error_code ec;
     auto target = path.string() + kFailedSuffix;
@@ -377,6 +342,29 @@ void MarkFailed(std::filesystem::path const& path) {
     std::filesystem::rename(path, target, ec);
     if (ec)
         logger.warn("could not mark {} as failed: {}", path.string(), ec.message());
+}
+
+// Keeps the PC file after a successful conversion so a later converter can
+// convert it again, and so it is not lost.
+void KeepOriginal(std::filesystem::path const& path, std::filesystem::path const& modelRoot) {
+    std::error_code ec;
+    if (modelRoot.empty()) {
+        std::filesystem::remove(path, ec);
+        return;
+    }
+    auto folder = modelRoot / kOriginalsFolder;
+    std::filesystem::create_directories(folder, ec);
+    // an earlier copy of the same file is replaced, not duplicated
+    auto target = folder / path.filename();
+    std::filesystem::remove(target, ec);
+    std::filesystem::rename(path, target, ec);
+    if (ec) {
+        // different filesystem or similar: copying is fine, losing it is not
+        ec.clear();
+        std::filesystem::copy_file(path, target, std::filesystem::copy_options::overwrite_existing, ec);
+        if (!ec)
+            std::filesystem::remove(path, ec);
+    }
 }
 
 void WriteGuard(std::filesystem::path const& modelRoot, std::filesystem::path const& source) {
@@ -399,7 +387,7 @@ void RestoreFailed(std::filesystem::path const& directory) {
         return;
     std::vector<std::filesystem::path> failed;
     for (std::filesystem::recursive_directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
-        if (it->is_regular_file(ec) && Lower(it->path().extension().string()) == kFailedSuffix)
+        if (it->is_regular_file(ec) && LowerExtension(it->path()) == kFailedSuffix)
             failed.emplace_back(it->path());
     }
     for (auto const& path : failed) {
@@ -409,6 +397,156 @@ void RestoreFailed(std::filesystem::path const& directory) {
         if (!std::filesystem::exists(original, renameError))
             std::filesystem::rename(path, original, renameError);
     }
+}
+
+// Converted models found in a folder that is not indexed for their type (an
+// older build wrote a .cyoob next to a .bloq in Sabers or Legacy, and deleted
+// the .bloq). Move them where they are listed.
+int RelocateStrayModels(std::filesystem::path const& modelRoot) {
+    static std::map<std::string, std::string> const homes = {{".whacker", "Sabers"}, {".cyoob", "Notes"}, {".box", "Walls"}};
+    int moved = 0;
+    for (auto const& folder : {"Sabers", "Notes", "Walls", "Legacy"}) {
+        std::error_code ec;
+        auto directory = modelRoot / folder;
+        if (!std::filesystem::is_directory(directory, ec))
+            continue;
+        std::vector<std::filesystem::path> stray;
+        for (std::filesystem::directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code typeError;
+            if (!it->is_regular_file(typeError))
+                continue;
+            auto home = homes.find(LowerExtension(it->path()));
+            if (home != homes.end() && home->second != folder)
+                stray.emplace_back(it->path());
+        }
+        for (auto const& path : stray) {
+            auto target = UniquePath(modelRoot / homes.at(LowerExtension(path)), path.filename());
+            std::error_code moveError;
+            std::filesystem::rename(path, target, moveError);
+            if (!moveError) {
+                moved++;
+                logger.info("moved {} to {}", path.string(), target.string());
+            }
+        }
+    }
+    return moved;
+}
+
+std::string RevisionString() {
+    return std::to_string(Vivify::BundleConvert::kConverterRevision) + "." + std::to_string(Compat::kRevision);
+}
+
+// True once per converter update: failed files get another try, and kept
+// originals are converted again with the new converter.
+bool ConverterChanged(std::filesystem::path const& modelRoot) {
+    std::string stored;
+    {
+        std::ifstream in(modelRoot / kRevisionName);
+        std::getline(in, stored);
+    }
+    if (stored == RevisionString())
+        return false;
+    std::ofstream out(modelRoot / kRevisionName, std::ios::trunc);
+    out << RevisionString();
+    return true;
+}
+
+// Existing converted outputs by the PC file they came from.
+std::map<std::string, std::filesystem::path> OutputsBySource(std::filesystem::path const& modelRoot) {
+    std::map<std::string, std::filesystem::path> outputs;
+    for (auto const& folder : {"Sabers", "Notes"}) {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(modelRoot / folder, ec), end; !ec && it != end; it.increment(ec)) {
+            auto extension = LowerExtension(it->path());
+            if (extension != ".whacker" && extension != ".cyoob")
+                continue;
+            auto package = ReadFileFromZip(it->path().string(), "package.json");
+            if (package.find("\"pcSource\"") == std::string::npos)
+                continue;
+            try {
+                auto manifest = ReadFromString<Manifest>(package);
+                auto info = manifest.config.Parse<SaberInfo>();
+                if (!info.pcSource.empty())
+                    outputs[Lower(info.pcSource)] = it->path();
+            } catch (...) {
+            }
+        }
+    }
+    return outputs;
+}
+
+// Models converted before the compatibility pass existed: run it on their
+// bundles now, so they load in the original mod too. Their PC sources were
+// deleted back then, so they cannot simply be converted again.
+int UpgradeConvertedModels(std::filesystem::path const& modelRoot) {
+    int upgraded = 0;
+    for (auto const& [folder, type] : {std::pair{"Sabers", PcModelType::Saber}, std::pair{"Notes", PcModelType::Block}}) {
+        std::error_code ec;
+        std::vector<std::filesystem::path> candidates;
+        for (std::filesystem::directory_iterator it(modelRoot / folder, ec), end; !ec && it != end; it.increment(ec)) {
+            if (LowerExtension(it->path()) == QuestExtensionFor(type))
+                candidates.emplace_back(it->path());
+        }
+        for (auto const& path : candidates) {
+            try {
+                auto package = ReadFileFromZip(path.string(), "package.json");
+                if (package.find("\"fromPc\"") == std::string::npos)
+                    continue;
+                auto manifest = ReadFromString<Manifest>(package);
+                bool upgrade = false;
+                if (type == PcModelType::Saber) {
+                    auto info = manifest.config.Parse<SaberInfo>();
+                    upgrade = info.fromPc && info.questCompat < Compat::kRevision;
+                } else {
+                    auto info = manifest.config.Parse<NoteInfo>();
+                    upgrade = info.fromPc && info.questCompat < Compat::kRevision;
+                }
+                if (!upgrade)
+                    continue;
+
+                auto bundle = path.string() + ".upgrade.bundle";
+                if (!ExtractFileFromZip(path.string(), manifest.androidFileName, bundle))
+                    continue;
+                std::string note;
+                bool const legacy = MakeCompatible(bundle, type, note);
+                if (type == PcModelType::Saber) {
+                    auto info = manifest.config.Parse<SaberInfo>();
+                    info.isLegacy = legacy;
+                    info.questCompat = Compat::kRevision;
+                    manifest.config = info;
+                } else {
+                    auto info = manifest.config.Parse<NoteInfo>();
+                    info.isLegacy = legacy;
+                    info.questCompat = Compat::kRevision;
+                    manifest.config = info;
+                }
+
+                std::vector<std::pair<std::string, std::string>> files;
+                files.emplace_back("package.json", WriteToString(manifest));
+                if (!manifest.descriptor.coverImage.empty()) {
+                    auto cover = ReadFileFromZip(path.string(), manifest.descriptor.coverImage);
+                    if (!cover.empty())
+                        files.emplace_back(manifest.descriptor.coverImage, cover);
+                }
+                auto temporary = path.string() + ".tmp";
+                bool const written = WriteZipFile(temporary, files, {{manifest.androidFileName, bundle}});
+                std::error_code removeError;
+                std::filesystem::remove(bundle, removeError);
+                if (!written)
+                    continue;
+                std::filesystem::rename(temporary, path, removeError);
+                if (removeError) {
+                    std::filesystem::remove(temporary, removeError);
+                    continue;
+                }
+                upgraded++;
+                logger.info("upgraded {}: {}", path.filename().string(), note);
+            } catch (std::exception const& e) {
+                logger.warn("could not upgrade {}: {}", path.string(), e.what());
+            }
+        }
+    }
+    return upgraded;
 }
 
 }  // namespace
@@ -439,20 +577,21 @@ BatchResult ConvertDirectoryModels(std::filesystem::path const& directory, std::
         if (!std::filesystem::exists(directory, ec) || !std::filesystem::is_directory(directory, ec))
             return result;
 
-        // Snapshot candidates before writing outputs. This avoids walking newly
-        // created Quest archives during the same recursive directory scan.
         std::vector<std::filesystem::path> candidates;
         for (std::filesystem::recursive_directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
             std::error_code typeError;
             if (!it->is_regular_file(typeError))
                 continue;
-            auto ext = Lower(it->path().extension().string());
+            auto ext = LowerExtension(it->path());
             if (ext == ".saber" || ext == ".bloq" || ext == ".pixie")
                 candidates.emplace_back(it->path());
         }
+        if (candidates.empty())
+            return result;
+
+        auto outputs = modelRoot.empty() ? std::map<std::string, std::filesystem::path>{} : OutputsBySource(modelRoot);
 
         for (auto const& path : candidates) {
-            auto ext = Lower(path.extension().string());
             if (!IsPcModelBundle(path.string())) {
                 result.errors.emplace_back(path.string() + ": not a readable UnityFS bundle");
                 result.failed++;
@@ -460,14 +599,17 @@ BatchResult ConvertDirectoryModels(std::filesystem::path const& directory, std::
                 continue;
             }
 
-            PcModelType const type = PcModelTypeFromExtension(ext);
+            PcModelType const type = PcModelTypeFromExtension(LowerExtension(path));
             auto const destination = OutputFolderFor(type, directory, modelRoot);
+            std::filesystem::path replace;
+            if (auto it = outputs.find(Lower(path.filename().string())); it != outputs.end() && it->second.parent_path() == destination)
+                replace = it->second;
             auto const begin = std::chrono::steady_clock::now();
 
             WriteGuard(modelRoot, path);
             ConvertResult out;
             try {
-                out = ConvertPcModelToQuest(path.string(), destination, type);
+                out = ConvertPcModelToQuest(path.string(), destination, type, replace);
             } catch (std::exception const& e) {
                 out.ok = false;
                 out.message = std::string("conversion threw: ") + e.what();
@@ -477,17 +619,9 @@ BatchResult ConvertDirectoryModels(std::filesystem::path const& directory, std::
             }
             ClearGuard(modelRoot);
 
-            auto const seconds =
-                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count() / 1000.0;
+            auto const seconds = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count() / 1000.0;
             if (out.ok) {
-                std::error_code removeError;
-                std::filesystem::remove(path, removeError);
-                if (removeError) {
-                    result.failed++;
-                    result.errors.emplace_back(path.string() + ": converted, but source could not be removed: " + removeError.message());
-                    logger.error("converted {}, but could not remove source: {}", path.string(), removeError.message());
-                    continue;
-                }
+                KeepOriginal(path, modelRoot);
                 result.converted++;
                 logger.info("converted {} in {:.1f}s: {}", path.filename().string(), seconds, out.message);
             } else {
@@ -518,14 +652,40 @@ bool ConvertAllAsync(std::filesystem::path const& modelRoot, bool retryFailed, s
     std::thread([modelRoot, retryFailed, onDone = std::move(onDone)]() {
         BatchResult total;
         try {
-            for (auto const& subfolder : {"Sabers", "Notes", "Walls", "Legacy"}) {
-                if (retryFailed)
+            total.changed += RelocateStrayModels(modelRoot);
+
+            bool const updated = ConverterChanged(modelRoot);
+            if (updated || retryFailed) {
+                for (auto const& subfolder : {"Sabers", "Notes", "Walls", "Legacy"})
                     RestoreFailed(modelRoot / subfolder);
+            }
+            if (updated) {
+                // a new converter: convert the kept originals again
+                logger.info("converter updated to {}, reconverting kept PC models", RevisionString());
+                std::error_code ec;
+                std::vector<std::filesystem::path> originals;
+                for (std::filesystem::directory_iterator it(modelRoot / kOriginalsFolder, ec), end; !ec && it != end; it.increment(ec))
+                    originals.emplace_back(it->path());
+                for (auto const& path : originals) {
+                    auto type = PcModelTypeFromExtension(LowerExtension(path));
+                    if (type == PcModelType::Unknown)
+                        continue;
+                    std::error_code moveError;
+                    std::filesystem::rename(path, UniquePath(modelRoot / (type == PcModelType::Saber ? "Sabers" : "Notes"), path.filename()), moveError);
+                }
+            }
+
+            total.changed += UpgradeConvertedModels(modelRoot);
+
+            for (auto const& subfolder : {"Sabers", "Notes", "Walls", "Legacy"}) {
                 auto result = ConvertDirectoryModels(modelRoot / subfolder, modelRoot);
                 total.converted += result.converted;
                 total.failed += result.failed;
                 total.errors.insert(total.errors.end(), result.errors.begin(), result.errors.end());
             }
+        } catch (std::exception const& e) {
+            total.failed++;
+            total.errors.emplace_back(std::string("background conversion failed: ") + e.what());
         } catch (...) {
             total.failed++;
             total.errors.emplace_back("background conversion failed unexpectedly");

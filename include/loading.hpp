@@ -28,4 +28,7 @@ namespace CustomModels {
     // Removes cached bundle files that no longer belong to an installed model.
     // Only safe before anything has been loaded (startup).
     void CleanBundleCache();
+    // Deletes the old .weeee... trail packages, repointing selections at their
+    // sabers. Call at startup before LoadManifests.
+    void RemoveTrailPackages();
 }

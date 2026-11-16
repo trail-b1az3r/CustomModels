@@ -8,6 +8,8 @@
 namespace CustomModels {
     std::string ReadFileFromZip(std::string const& path, std::string const& file);
 
+    std::vector<std::string> ListZipFiles(std::string const& path);
+
     // Streams one entry of a zip to a file on disk without loading it into
     // memory. Writes to output + ".part" and renames on success.
     bool ExtractFileFromZip(std::string const& path, std::string const& file, std::string const& output);

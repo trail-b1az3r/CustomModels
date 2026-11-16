@@ -27,11 +27,6 @@
 
 namespace CustomModels::Converter {
 
-// Reserved for a future Unity 6 trail package format. Intentionally not
-// recognized by loaders, scanners, selectors, or converters yet.
-inline constexpr char ReservedUnity6TrailExtension[] = ".qweeeeeeeeeeeeeeeeeeeee";
-
-
 // Kind of PC model, used to pick the Quest output container and load category.
 enum class PcModelType {
     Saber,   // .saber  -> .whacker  (Sabers/)
@@ -59,19 +54,23 @@ struct ConvertResult {
 // needed changing. destPath is only created on success.
 ConvertResult ConvertBundleToAndroid(std::string const& sourcePath, std::string const& destPath);
 
-// Convert one PC model file into a Quest-format zip (.whacker/.cyoob/.box)
-// placed next to the source (same stem, Quest extension). The zip contains the
-// converted model.bundle, a package.json descriptor and a thumbnail.png.
-// Returns the path to the written zip in message when ok.
+// Convert one PC model file into a Quest-format zip (.whacker/.cyoob) in
+// destFolder. The zip contains the converted model.bundle, a package.json
+// descriptor and a thumbnail.png. The bundle is also made loadable by the
+// original CustomModels mod (compat/QuestCompat.hpp). `replace`, when given,
+// is an earlier output of the same source to overwrite in place.
 ConvertResult ConvertPcModelToQuest(std::string const& sourcePath,
                                     std::filesystem::path const& destFolder,
-                                    PcModelType type);
+                                    PcModelType type,
+                                    std::filesystem::path const& replace = {});
 
 // Convert every PC model bundle found under directory (recursively) into Quest
 // format, removing the source PC files as they are converted. Reports counts.
 struct BatchResult {
     int converted = 0;
     int failed = 0;
+    // existing models moved to their folder or upgraded in place
+    int changed = 0;
     std::vector<std::string> errors;
 };
 // When modelRoot is given (the mod's data folder), outputs go to the folder

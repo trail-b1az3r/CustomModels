@@ -46,6 +46,22 @@ std::string CustomModels::ReadFileFromZip(std::string const& path, std::string c
     return ret;
 }
 
+std::vector<std::string> CustomModels::ListZipFiles(std::string const& path) {
+    std::vector<std::string> names;
+    if (!fileexists(path) || std::filesystem::is_directory(path))
+        return names;
+    auto zip = zip_open(path.data(), ZIP_RDONLY, nullptr);
+    if (!zip)
+        return names;
+    auto const count = zip_get_num_entries(zip, 0);
+    for (zip_int64_t i = 0; i < count; i++) {
+        if (auto name = zip_get_name(zip, i, ZIP_FL_ENC_GUESS))
+            names.emplace_back(name);
+    }
+    zip_discard(zip);
+    return names;
+}
+
 bool CustomModels::ExtractFileFromZip(std::string const& path, std::string const& file, std::string const& output) {
     if (!fileexists(path) || std::filesystem::is_directory(path))
         return false;

@@ -12,6 +12,7 @@
 #include "material.hpp"
 #include "metacore/shared/operators.hpp"
 #include "selection.hpp"
+#include "reesaber.hpp"
 #include "trail.hpp"
 #include "utils.hpp"
 
@@ -240,6 +241,7 @@ static void FindPcTrails(UnityEngine::GameObject* prefab, CustomModels::Saber& s
 
 void CustomModels::Saber::SetDefault() {
     asset.Unload();
+    ree.reset();
     info.hasTrail = true;
     info.keepFakeGlow = true;
     info.isLegacy = false;
@@ -254,6 +256,40 @@ bool CustomModels::Saber::ParseInfo(std::string const& file) {
         logger.error("failed to parse saber config for {}: {}", file, e.what());
         return false;
     }
+    return true;
+}
+
+bool CustomModels::Saber::LoadSpecial(std::string const& file) {
+    if (!Ree::IsPresetFile(file)) {
+        ree.reset();
+        return false;
+    }
+    if (ree && ree->file == file)
+        return true;
+    asset.Unload();
+    ree.reset();
+    leftTrails.clear();
+    rightTrails.clear();
+
+    std::string error;
+    auto loaded = Ree::Load(file, error);
+    if (!loaded) {
+        logger.error("failed to load ReeSabers preset {}: {}", file, error);
+        SetDefault();
+        return true;
+    }
+    ree = loaded;
+    info.hasTrail = true;
+    info.keepFakeGlow = false;
+    info.isLegacy = false;
+    Ree::MakeTrails(*ree, true, leftTrails);
+    Ree::MakeTrails(*ree, false, rightTrails);
+    // picking it as a trail should always give a trail
+    if (leftTrails.empty() && rightTrails.empty() && trailSelection) {
+        leftTrails = {GetDefaultTrail(0)};
+        rightTrails = {GetDefaultTrail(1)};
+    }
+    logger.info("loaded ReeSabers preset {} ({} trail(s) per saber)", file, leftTrails.size());
     return true;
 }
 
@@ -364,7 +400,11 @@ static UnityEngine::GameObject* CreateSaber(bool menu, GlobalNamespace::SaberTyp
     CustomModels::Saber* saber = dynamic_cast<CustomModels::Saber*>(CustomModels::assets[selection]);
 
     auto name = type == GlobalNamespace::SaberType::SaberA ? "LeftSaber" : "RightSaber";
-    auto instance = saber->asset.InstantiateChild(name);
+    UnityEngine::GameObject* instance = nullptr;
+    if (saber->ree)
+        instance = CustomModels::Ree::BuildSaber(*saber->ree);
+    else
+        instance = saber->asset.InstantiateChild(name);
     if (!instance) {
         if (menu && !getConfig().MenuSaber())
             instance = UnityEngine::GameObject::New_ctor();
